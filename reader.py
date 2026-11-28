@@ -105,7 +105,8 @@ async def delayed_reply(chat_id, user_id, msg_date):
 # Báo cho bạn ngay, rồi chuyển tiếp sang chị (RELAY_TARGET) từ tài khoản của bạn.
 GD = ("diem danh giao duc truoc le chu nhat", "Giáo dục trước lễ CN")
 DL_CN = ("diem danh dang le chu nhat", "Dâng lễ Chủ nhật")
-LN = ("diem danh tham gia le nhom", "Tham gia lễ nhóm")
+LN = ("diem danh tham gia gd sple", "GD SPLE")
+SP = ("diem danh tham gia sple", "SPLE")
 ST = ("diem danh giao duc sach sang tao troi dat", "Giáo dục sách Sáng tạo Trời Đất")
 REVIEWS = [  # id, thứ (0=T2), giờ rà soát, các bảng; nhac=True: chỉ nhắc, không forward bảng
     # mỗi lượt: tin 1 = forward nguyên bảng gốc (cho bạn qua Saved Messages và cho chị qua tài khoản của bạn),
@@ -115,6 +116,7 @@ REVIEWS = [  # id, thứ (0=T2), giờ rà soát, các bảng; nhac=True: chỉ 
     dict(id="t4", wd=2, at=_hm(os.getenv("THU4_REVIEW_TIME", "19:10")), tables=[("diem danh dang le thu 4", "Dâng lễ thứ 4")]),
     dict(id="cn_gd", wd=6, at=_hm(os.getenv("CN_GD_REVIEW_TIME", "10:00")), tables=[GD]),
     dict(id="t7", wd=5, at=_hm(os.getenv("THU7_REVIEW_TIME", "21:00")), tables=[LN]),
+    dict(id="t7_sang", wd=5, at=_hm(os.getenv("THU7_SANG_REVIEW_TIME", "11:00")), tables=[SP]),
     dict(id="t7_nhac", wd=5, at=_hm(os.getenv("THU7_NHAC_TIME", "20:58")), tables=[LN], nhac=True),
     dict(id="cn", wd=6, at=_hm(os.getenv("CN_REVIEW_TIME", "11:40")), tables=[GD, DL_CN]),
     # hằng ngày: forward nguyên bài Mana (17:30) / bài Cảm nhận KT (23:30) trong nhóm, rồi tới dòng "có ... chưa ..."
@@ -211,8 +213,9 @@ async def run_review(group, rv: dict, at: str, relay_out: bool):
         if users:
             text = f"Dạ anh chị {' '.join(users)} điểm danh {label.lower()} giúp em nha ạ"
             await notify_admin(text)
-            if relay_out:
-                bot.relay(text)
+            chi_users = bot.mention_users(miss, True)  # chị không nhận @santa_claws_6
+            if relay_out and chi_users:
+                bot.relay(f"Dạ anh chị {' '.join(chi_users)} điểm danh {label.lower()} giúp em nha ạ")
         elif not miss:
             await notify_admin(f"📋 {label} {now:%d/%m} — lúc {at}: tất cả đã điểm danh ⭕️ ✅")
         else:
@@ -246,7 +249,7 @@ async def run_post(group, rv: dict, relay_out: bool):
     line = bot.kt_summary(day0) if weekly else bot.mana_line(now.date())
     await notify_admin(line)
     if relay_out and rv.get("relay", True):
-        bot.relay(line)
+        bot.relay(bot.kt_summary(day0, True) if weekly else bot.mana_line(now.date(), True))  # bỏ @santa_claws_6
 
 
 async def list_members(group) -> str:
@@ -297,6 +300,9 @@ async def review_loop(group):
                 if due <= now < due + dt.timedelta(seconds=REVIEW_GRACE) and not (done and done[0] == now.date().isoformat()):
                     bot.db.execute("INSERT OR REPLACE INTO seen VALUES(?,?)", (key, now.date().isoformat())); bot.db.commit()
                     if bot.rag.paused():  # /tat: bỏ qua lượt này
+                        continue
+                    if bot.is_skipped(rv["id"]):  # /boqua_rasoat: bỏ qua đúng lượt này
+                        bot.rag.log_event("hệ thống", f"Bỏ qua lượt rà soát {rv['id']} theo lệnh của admin")
                         continue
                     if rv.get("post"):
                         await run_post(group, rv, relay_out=True)

@@ -88,7 +88,7 @@ def _fmt_state(state) -> str:
             + (f"; báo vắng: {', '.join(absent)}" if absent else ""))
 
 
-def _question_days(q: str):
+def _question_days(q: str, fallback: bool = True):
     today = dt.datetime.now(TZ).date()
     days = []
     for d, m in re.findall(r"(\d{1,2})\s*[/.\-]\s*(\d{1,2})(?!\d)", q):
@@ -103,7 +103,18 @@ def _question_days(q: str):
         days.append(today - dt.timedelta(days=2))
     if "hôm nay" in low or "hom nay" in low:
         days.append(today)
-    return list(dict.fromkeys(days)) or [today - dt.timedelta(days=i) for i in range(3)]
+    # "thứ 4", "thứ tư", "chủ nhật" (+ "tuần trước"): ngày gần nhất không ở tương lai
+    names = {"hai": 0, "2": 0, "ba": 1, "3": 1, "tư": 2, "4": 2, "năm": 3, "5": 3, "sáu": 4, "6": 4, "bảy": 5, "7": 5}
+    for w in re.findall(r"thứ\s+(hai|ba|tư|năm|sáu|bảy|[2-7])\b", low):
+        d = today - dt.timedelta(days=(today.weekday() - names[w]) % 7)
+        days.append(d - dt.timedelta(days=7) if "tuần trước" in low or "tuan truoc" in low else d)
+    if re.search(r"chủ nhật|cn\b", low):
+        d = today - dt.timedelta(days=(today.weekday() - 6) % 7)
+        days.append(d - dt.timedelta(days=7) if "tuần trước" in low else d)
+    days = list(dict.fromkeys(days))
+    if days or not fallback:
+        return days
+    return [today - dt.timedelta(days=i) for i in range(2)]
 
 
 def _ask_time(q: str):
@@ -268,7 +279,12 @@ SYSTEM = (
     "LỊCH SỬ MANA cho biết trạng thái từng ngày theo từng bài đăng trong nhóm. Khi hỏi ai chưa điểm danh/báo cáo Mana "
     "vào một ngày hoặc giờ cụ thể, dùng dòng '=> Tại HH:MM' (nếu có), liệt kê tên các mã trong 'CHƯA điểm danh' và nêu giờ của bài làm căn cứ.\n"
     "LỊCH SỬ KT là báo cáo Cảm nhận Kinh Thánh tuần (mỗi người 7 ô T2..CN); hỏi ai chưa cảm nhận/báo cáo KT vào "
-    "một ngày hoặc giờ cụ thể thì dùng dòng '=> Tại HH:MM' hoặc mốc gần nhất, liệt kê mã và các ngày còn trống."
+    "một ngày hoặc giờ cụ thể thì dùng dòng '=> Tại HH:MM' hoặc mốc gần nhất, liệt kê mã và các ngày còn trống.\n"
+    "THỐNG KÊ ĐÃ ĐẾM là số liệu đã tính sẵn bằng code: khi hỏi 'ai hay thiếu nhất', 'bao nhiêu lần', hãy lấy số từ đó, "
+    "KHÔNG tự đếm lại; xếp từ nhiều đến ít và nêu khoảng thời gian tính.\n"
+    "Các lượt trước (luot_truoc) là hội thoại đang diễn ra: câu hỏi ngắn như 'còn hôm qua?', 'vậy ai nữa?' phải hiểu theo ngữ cảnh đó. "
+    "Trả lời đi thẳng vào kết quả ở dòng đầu, rồi mới tới chi tiết (dạng gạch đầu dòng ngắn nếu có nhiều người); "
+    "nếu câu hỏi mơ hồ (thiếu ngày/giờ/loại báo cáo) thì nêu giả định bạn dùng hoặc hỏi lại một câu ngắn."
 )
 
 
@@ -284,7 +300,7 @@ async def _ask_gemini(user: str) -> str:
             "generationConfig": {"maxOutputTokens": 4096}}
     last = None
     async with httpx.AsyncClient(timeout=25) as h:
-        for m in list(dict.fromkeys([GEMINI_MODEL] + GEMINI_FALLBACKS)) * 2:  # 2 vòng qua danh sách model
+        for m in list(dict.fromkeys(["gemini-3.5-flash", GEMINI_MODEL] + GEMINI_FALLBACKS)) * 2:  # model mạnh nhất trước  # 2 vòng qua danh sách model
             try:
                 r = await h.post(f"https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent",
                                  headers={"x-goog-api-key": key}, json=body)
@@ -322,19 +338,105 @@ async def _ask_claude(user: str) -> str:
     return "".join(b.get("text", "") for b in d.get("content", []) if b.get("type") == "text") or "(không có câu trả lời)"
 
 
+def stats_text(days: int = 35) -> str:
+    """Thống kê đã đếm sẵn bằng code (mô hình đếm dễ sai): ai hay thiếu Mana / KT nhất."""
+    import json
+    from collections import Counter
+    today = dt.datetime.now(TZ).date()
+    out = []
+    miss, absent, total = Counter(), Counter(), 0
+    for i in range(1, days + 1):
+        day = (today - dt.timedelta(days=i)).isoformat()
+        snaps = mana_snapshots(day)
+        if not snaps:
+            continue
+        total += 1
+        for c, (st, _) in snaps[-1][1].items():
+            if st == "missing":
+                miss[c] += 1
+            elif st == "absent":
+                absent[c] += 1
+    if total:
+        out.append(f"MANA {days} ngày qua ({total} ngày có bài, tính theo bài cuối ngày): số ngày CHƯA điểm danh theo người: "
+                   + (", ".join(f"{c}: {n}" for c, n in miss.most_common()) or "không ai")
+                   + ("; số ngày báo vắng: " + ", ".join(f"{c}: {n}" for c, n in absent.most_common()) if absent else ""))
+    kmiss, weeks = Counter(), 0
+    for (w,) in db.execute("SELECT DISTINCT week FROM kt_posts ORDER BY week").fetchall():
+        snaps = kt_snapshots(w)
+        if not snaps:
+            continue
+        wk = dt.date.fromisoformat(w)
+        done = min(max((today - wk).days, 0), 7)  # số ngày đã trôi qua của tuần (không tính hôm nay)
+        if done == 0:
+            continue
+        weeks += 1
+        for c, sl in snaps[-1][1].items():
+            kmiss[c] += sum(1 for k in range(done) if not sl[k])
+    if weeks:
+        out.append(f"KT ({weeks} tuần, chỉ tính các ngày đã qua): số ô TRỐNG theo người: "
+                   + (", ".join(f"{c}: {n}" for c, n in kmiss.most_common() if n) or "không ai"))
+    return "\n".join(out) or "(chưa đủ dữ liệu thống kê)"
+
+
+_TOPICS = {  # chủ đề -> từ khóa; chỉ nhét dữ liệu liên quan vào prompt để mô hình đỡ rối
+    "mana": ("mana", "điểm danh", "diem danh", "chưa cảm nhận mana"),
+    "kt": ("kt", "kinh thánh", "kinh thanh", "cảm nhận", "cam nhan", "báo cáo tuần"),
+    "log": ("bot", "gửi", "nhắc", "lúc mấy", "tin ", "tạm dừng", "/tat", "báo cáo cho", "chuyển"),
+    "stats": ("hay ", "nhiều nhất", "ít nhất", "thống kê", "bao nhiêu lần", "thường", "tháng", "xếp hạng", "top", "mấy lần", "tổng"),
+}
+HISTORY = []  # [(câu hỏi, trả lời)] gần nhất, để hỏi tiếp kiểu "còn hôm qua thì sao?"
+HISTORY_TURNS = 6
+
+
+def _topics(q: str):
+    low = " " + q.lower() + " "
+    t = {k for k, ws in _TOPICS.items() if any(w in low for w in ws)}
+    return t or {"mana", "kt", "log"}  # không rõ chủ đề: đưa đủ như trước
+
+
+_STOP = set("la va cua co khong nao ai gi the nay do thi ma de cho voi mot cac nhung duoc bi tu trong ve den toi ban em anh chi hay "
+            "lam sao nhu bao nhieu may khi nen se da dang roi qua".split())
+
+
+def _plain(w: str) -> str:
+    import unicodedata
+    return unicodedata.normalize("NFD", w.lower()).encode("ascii", "ignore").decode().replace("đ", "d")
+
+
+def search_terms(query: str):
+    ws = [w for w in re.findall(r"\w+", query) if len(w) > 1 and _plain(w) not in _STOP]
+    return ws
+
+
 async def answer(question: str) -> str:
-    hits = search(question)
+    topics = _topics(question)
+    # câu hỏi nối tiếp không nêu ngày/giờ: mượn ngày/giờ từ câu trước
+    ctxq = question
+    if HISTORY and not _question_days(question, fallback=False) and not _ask_time(question):
+        ctxq = HISTORY[-1][0] + " " + question
+    ws = search_terms(question)
+    hits = []
+    if ws:
+        hits = db.execute("SELECT source, text FROM chunks WHERE chunks MATCH ? ORDER BY bm25(chunks) LIMIT 6",
+                          (" OR ".join(f'"{w}"' for w in ws),)).fetchall()
     docs = "\n\n".join(f"[{s}] {t}" for s, t in hits) or "(không tìm thấy đoạn tài liệu liên quan)"
     now = dt.datetime.now(TZ)
-    user = (f"<bay_gio>{now:%Y-%m-%d %H:%M} ({_WD[now.weekday()]}), múi giờ Việt Nam. "
-            f"Chế độ tạm dừng: {'ĐANG TẮT (/tat)' if paused() else 'bình thường'}</bay_gio>\n\n"
-            f"<lich_tu_dong>\n{schedule_text()}\n</lich_tu_dong>\n\n"
-            f"<nhat_ky_gui_tin>\n{activity_summary()}\n</nhat_ky_gui_tin>\n\n"
-            f"<lich_su_mana>\n{mana_history_text(question)}\n</lich_su_mana>\n\n"
-            f"<lich_su_kt>\n{kt_history_text(question)}\n</lich_su_kt>\n\n"
-            f"<du_lieu_diem_danh>\n{attendance_summary()}\n</du_lieu_diem_danh>\n\n"
-            f"<tai_lieu>\n{docs}\n</tai_lieu>\n\nCâu hỏi: {question}")
+    parts = [f"<bay_gio>{now:%Y-%m-%d %H:%M} ({_WD[now.weekday()]}), múi giờ Việt Nam. "
+             f"Chế độ tạm dừng: {'ĐANG TẮT (/tat)' if paused() else 'bình thường'}</bay_gio>"]
+    if "log" in topics:
+        parts += [f"<lich_tu_dong>\n{schedule_text()}\n</lich_tu_dong>",
+                  f"<nhat_ky_gui_tin>\n{activity_summary()}\n</nhat_ky_gui_tin>"]
+    if "mana" in topics:
+        parts.append(f"<lich_su_mana>\n{mana_history_text(ctxq)}\n</lich_su_mana>")
+    if "kt" in topics:
+        parts.append(f"<lich_su_kt>\n{kt_history_text(ctxq)}\n</lich_su_kt>")
+    if "stats" in topics:
+        parts.append(f"<thong_ke_da_dem>\n{stats_text()}\n</thong_ke_da_dem>")
+    parts += [f"<du_lieu_diem_danh>\n{attendance_summary()}\n</du_lieu_diem_danh>", f"<tai_lieu>\n{docs}\n</tai_lieu>"]
+    prior = "".join(f"<luot_truoc>\nHỏi: {q}\nĐáp: {a}\n</luot_truoc>\n" for q, a in HISTORY[-HISTORY_TURNS:])
+    user = "\n\n".join(parts) + f"\n\n{prior}Câu hỏi: {question}"
     gkey = os.getenv("GEMINI_API_KEY", "")
-    if gkey and not gkey.startswith("dán"):
-        return await _ask_gemini(user)
-    return await _ask_claude(user)
+    ans = await (_ask_gemini(user) if gkey and not gkey.startswith("dán") else _ask_claude(user))
+    HISTORY.append((question, ans[:1500]))
+    del HISTORY[:-HISTORY_TURNS]
+    return ans

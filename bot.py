@@ -1,11 +1,12 @@
 """Bot chỉ chat RIÊNG với admin: nhắc giờ điểm danh, đối chiếu danh sách, hỏi đáp RAG."""
-import logging, os, re, sqlite3, unicodedata, datetime as dt
+import asyncio, logging, os, re, sqlite3, unicodedata, datetime as dt
 from zoneinfo import ZoneInfo
 from dotenv import load_dotenv
 from telegram import Update
 from telegram.ext import (Application, ChatMemberHandler, CommandHandler, ContextTypes,
                           MessageHandler, filters)
 import rag
+from apscheduler.events import EVENT_JOB_MISSED
 
 load_dotenv()
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -24,9 +25,10 @@ CN_DL_TIME = os.getenv("CN_DANGLE_TIME", "11:00")
 THU5_TIME = os.getenv("THU5_TIME", "08:00")
 THU4_TIME = os.getenv("THU4_TIME", "11:00")
 THU7_TIME = os.getenv("THU7_TIME", "20:30")
+THU7S_TIME = os.getenv("THU7_SANG_TIME", "10:30")
 THU3_TIME = os.getenv("THU3_TIME", "08:00")
 MANA_TIME = os.getenv("MANA_CHECK_TIME", "17:30")
-MANA_DAYS = tuple(int(d) for d in os.getenv("MANA_DAYS", "0,1,2,3,4,5,6").split(","))
+MANA_DAYS = tuple(int(d) for d in os.getenv("MANA_DAYS", "0,1,2,3,4").split(","))
 TEMPLATE_FILE = "template.txt"
 
 db = rag.db  # dùng chung 1 database (members / sessions / checkins / chunks)
@@ -51,6 +53,10 @@ async def send_admin(bot, text: str):
             logging.warning("Gửi tin cho admin lỗi mạng, thử lại lần %d", i + 1)
             await asyncio.sleep(5 * (i + 1))
     logging.error("Không gửi được tin cho admin sau 5 lần thử")
+    SEND_FAILS[0] += 1
+
+
+SEND_FAILS = [0]  # đếm số lần gửi cho admin thất bại hẳn (để job quan trọng biết mà chạy bù)
 
 
 def relay_on() -> bool:
@@ -60,7 +66,7 @@ def relay_on() -> bool:
 
 def relay(text: str):
     """Xếp tin vào hàng đợi để tài khoản Telegram của bạn (chương trình reader) gửi tiếp cho người nhận."""
-    if relay_on() and not rag.paused():
+    if text and relay_on() and not rag.paused():  # text rỗng = không có gì để báo chị
         import time
         db.execute("INSERT INTO outbox(text, created) VALUES(?,?)", (text, time.time()))
         db.commit()
@@ -116,6 +122,47 @@ async def tudong(update: Update, ctx):
     row = db.execute("SELECT val FROM seen WHERE key='autoreply'").fetchone()
     state = "TẮT" if row and row[0] == "off" else "BẬT"
     await update.message.reply_text(f"Tự động trả lời \"đang bận\": {state}.\nDùng /tudong on hoặc /tudong off.")
+
+
+# ---------- bỏ qua đúng 1 lượt (tự hết hạn): /boqua_cn_form_giaoduc 09:30, /boqua_cn_rasoat_giaoduc 10:00, /boqua_cn_form_dangle 11:00 ----------
+SKIPS = {  # id -> (nhãn, thứ trong tuần, giờ hẹn)
+    "cn_form": ("form điểm danh giáo dục", 6, CN_GD_TIME),
+    "cn_gd": ("rà soát giáo dục", 6, os.getenv("CN_GD_REVIEW_TIME", "10:00")),
+    "cn_dl": ("form dâng lễ Chủ nhật", 6, CN_DL_TIME),
+}
+
+
+def _skip_target(sid: str) -> dt.date:
+    """Lượt kế tiếp chưa tới giờ của lịch `sid`: hôm nay nếu đúng thứ và chưa tới giờ, không thì tuần sau."""
+    _, wd, hhmm = SKIPS[sid]
+    now = dt.datetime.now(TZ)
+    h, m = map(int, hhmm.split(":"))
+    for i in range(8):
+        d = now.date() + dt.timedelta(days=i)
+        if d.weekday() == wd and dt.datetime.combine(d, dt.time(h, m), tzinfo=TZ) > now:
+            return d
+
+
+def is_skipped(sid: str, day: dt.date = None) -> bool:
+    day = day or dt.datetime.now(TZ).date()
+    row = db.execute("SELECT val FROM seen WHERE key=?", ("skip:" + sid,)).fetchone()
+    return bool(row and row[0] == day.isoformat())
+
+
+def make_skip_cmd(sid: str):
+    @admin_only
+    async def cmd(update: Update, ctx):
+        label, _, hhmm = SKIPS[sid]
+        target = _skip_target(sid)
+        if is_skipped(sid, target):  # gõ lần nữa = huỷ bỏ qua
+            db.execute("DELETE FROM seen WHERE key=?", ("skip:" + sid,)); db.commit()
+            rag.log_event("hệ thống", f"Admin huỷ bỏ qua {label} {hhmm} ngày {target:%d/%m}")
+            return await update.message.reply_text(f"↩️ Đã huỷ: lượt {label} {hhmm} ngày {target:%d/%m} sẽ chạy bình thường.")
+        db.execute("INSERT OR REPLACE INTO seen VALUES(?,?)", ("skip:" + sid, target.isoformat())); db.commit()
+        rag.log_event("hệ thống", f"Admin bỏ qua {label} {hhmm} ngày {target:%d/%m}")
+        await update.message.reply_text(f"⏭ Đã bỏ qua lượt {label} {hhmm} ngày {target:%d/%m} (chỉ lượt này, các lịch khác vẫn chạy). "
+                                        f"Gõ lại lệnh này để huỷ.")
+    return cmd
 
 
 @admin_only
@@ -365,9 +412,11 @@ def mana_summary(day: dt.date) -> str:
     return msg
 
 
-def mana_line(day: dt.date) -> str:
+def mana_line(day: dt.date, for_chi: bool = False) -> str:
     miss = [c for c, st, _ in mana_rows(day) if st == "missing"]
-    return ("có " + ", ".join(miss) + " chưa điểm danh Mana") if miss else "Tất cả đã điểm danh Mana ✅"
+    if miss:
+        return remind_line(miss, "điểm danh Mana", for_chi)
+    return "Tất cả đã điểm danh Mana ✅"
 
 
 def process_paste(text: str):
@@ -408,18 +457,27 @@ def load_usernames() -> dict:
     return out
 
 
-def mention_msg(codes, phrase: str) -> str:
-    """Tin để bạn gửi vào nhóm nhắc người còn thiếu: '@a @b anh chị {phrase} giúp em nha ạ'. Người chưa có @username bị bỏ qua."""
+SELF_USERNAME = "@santa_claws_6"  # chính bạn: chỉ nhắc riêng bạn, không báo chị
+
+
+def mention_users(codes, for_chi: bool = False) -> list:
+    """@username của những mã còn thiếu. for_chi=True: bỏ @santa_claws_6 (chỉ nhắc riêng bạn)."""
     names = load_usernames()
     users = [names[c.split("-")[0].strip()] for c in codes if c.split("-")[0].strip() in names]
-    return " ".join(users) + f" anh chị {phrase} giúp em nha ạ" if users else ""
+    return [u for u in users if not (for_chi and u.lower() == SELF_USERNAME)]
 
 
-async def send_mention(bot_, codes, phrase: str):
-    msg = mention_msg(codes, phrase)
-    if msg:
-        await send_admin(bot_, msg)
-        relay(msg)  # chuyển cho chị từ tài khoản của bạn (tắt bằng /chuyen off)
+def mention_msg(codes, phrase: str, for_chi: bool = False) -> str:
+    """Tin để bạn gửi vào nhóm nhắc người còn thiếu: 'Dạ anh chị @a @b {phrase} giúp em nha ạ'. Người chưa có @username bị bỏ qua."""
+    users = mention_users(codes, for_chi)
+    return f"Dạ anh chị {' '.join(users)} {phrase} giúp em nha ạ" if users else ""
+
+
+def remind_line(codes, phrase: str, for_chi: bool = False) -> str:
+    """'Dạ anh chị @a @b {phrase} giúp em nha ạ'. Bản cho bạn: nếu chưa ai có @username thì liệt kê mã.
+    Bản cho chị (for_chi): bỏ @santa_claws_6; không còn ai thì trả '' (không gửi chị)."""
+    msg = mention_msg(codes, phrase, for_chi)
+    return msg if (msg or for_chi) else "Chưa có @username trong usernames.txt cho: " + ", ".join(codes)
 
 
 async def mana_prenotice(ctx: ContextTypes.DEFAULT_TYPE):
@@ -432,8 +490,7 @@ async def mana_prenotice(ctx: ContextTypes.DEFAULT_TYPE):
     if any(st == "missing" for _, st, _ in mana_rows(now.date())):  # có người chưa điểm danh: báo bạn rồi chuyển chị
         line = mana_line(now.date())
         await send_admin(ctx.bot, line)
-        relay(line)
-        await send_mention(ctx.bot, [c for c, st, _ in mana_rows(now.date()) if st == "missing"], "cảm nhận Mana")
+        relay(mana_line(now.date(), True))  # chuyển chị (bỏ @santa_claws_6; tắt bằng /chuyen off)
 
 
 # ---------- báo cáo tuần (mỗi người 7 ô T2..CN) ----------
@@ -582,10 +639,9 @@ def kt_missing(start: dt.date):
     return [c for c, f in kt_rows(start) if sum(f) < need]
 
 
-def kt_summary(start: dt.date) -> str:
+def kt_summary(start: dt.date, for_chi: bool = False) -> str:
     miss = kt_missing(start)
-    line = ("có " + ", ".join(miss) + " chưa cảm nhận KT") if miss else "Tất cả đã cảm nhận KT ✅"
-    return line
+    return remind_line(miss, "cảm nhận KT", for_chi) if miss else "Tất cả đã cảm nhận KT ✅"
 
 
 def kt_report(start: dt.date) -> str:
@@ -604,8 +660,7 @@ async def kt_prenotice(ctx: ContextTypes.DEFAULT_TYPE):
                       "Nếu có, bạn copy bài dán vào đây giúp.")
     if kt_missing(start):  # có người chưa cảm nhận: báo bạn, chuyển chị, rồi soạn sẵn tin nhắc cho bạn
         await send_admin(ctx.bot, kt_summary(start))
-        relay(kt_summary(start))
-        await send_mention(ctx.bot, kt_missing(start), "cảm nhận KT")
+        relay(kt_summary(start, True))  # chuyển chị (bỏ @santa_claws_6)
 
 
 # ---------- tin nhắn cố định gửi cho bạn lúc 11:00 thứ 4 (nội dung nằm trong msg_thu4.txt, gửi y nguyên) ----------
@@ -631,10 +686,13 @@ async def thu4_job(ctx: ContextTypes.DEFAULT_TYPE):
         relay(render_thu4())
 
 
-def make_form_job(path: str, weekday: int):
+def make_form_job(path: str, weekday: int, skip_id: str = None):
     """Tạo job: đúng thứ `weekday` thì gửi form (đã điền ngày) cho admin và chuyển tiếp qua tài khoản của admin."""
     async def job(ctx: ContextTypes.DEFAULT_TYPE):
         if dt.datetime.now(TZ).weekday() == weekday:
+            if skip_id and is_skipped(skip_id):
+                rag.log_event("hệ thống", f"Bỏ qua {path} theo lệnh của admin")
+                return
             text = render_msg(path)
             await send_admin(ctx.bot, text)
             relay(text)
@@ -768,9 +826,13 @@ async def setup_profile(app):
         BotCommand("thu4", "Form dâng lễ thứ 4"),
         BotCommand("thu5", "Form điểm danh Jondo Dan thứ 5"),
         BotCommand("thu7", "Form điểm danh lễ nhóm tối thứ 7"),
+        BotCommand("thu7sang", "Form điểm danh SPLE sáng thứ 7"),
         BotCommand("giaoduc", "Form điểm danh giáo dục Chủ nhật"),
         BotCommand("dangle", "Form dâng lễ Chủ nhật"),
         BotCommand("kt", "Khung + báo cáo Cảm nhận KT"),
+        BotCommand("boqua_cn_form_giaoduc", "Bỏ qua form giáo dục CN 09:30 (lượt tới)"),
+        BotCommand("boqua_cn_rasoat_giaoduc", "Bỏ qua rà soát giáo dục CN 10:00 (lượt tới)"),
+        BotCommand("boqua_cn_form_dangle", "Bỏ qua form dâng lễ CN 11:00 (lượt tới)"),
         BotCommand("tat", "Tạm dừng mọi tin tự động"),
         BotCommand("bat", "Bật lại tin tự động"),
         BotCommand("chuyen", "Bật/tắt tự gửi báo cáo cho chị"),
@@ -794,17 +856,82 @@ def bot_schedule() -> str:
         f"- Hằng ngày {MANA_TIME[:5]} (báo trước 5 phút): bảng kết quả Mana + dòng ai chưa điểm danh (gửi bạn, rồi chuyển chị)",
         f"- Hằng ngày {KT_TIME[:5]} (báo trước 5 phút): khung Cảm nhận KT + dòng ai chưa cảm nhận (gửi bạn, rồi chuyển chị)",
         f"- Thứ 3 {THU3_TIME[:5]}: form sách Sáng tạo Trời Đất; Thứ 4 {THU4_TIME[:5]}: form dâng lễ; "
-        f"Thứ 5 {THU5_TIME[:5]}: form Jondo Dan; Thứ 7 {THU7_TIME[:5]}: form lễ nhóm",
+        f"Thứ 5 {THU5_TIME[:5]}: form Jondo Dan; Thứ 7 {THU7S_TIME[:5]}: form SPLE sáng (gửi chị), {THU7_TIME[:5]}: form GD SPLE tối",
         f"- Chủ nhật {CN_GD_TIME[:5]}: form giáo dục; {CN_DL_TIME[:5]}: form dâng lễ"])
 
 
-def daily(app, cb, when, **kw):
+LATE_WARN = int(os.getenv("LATE_WARN_S", "300"))  # job trễ hơn số giây này thì báo bạn
+_last_late = [None]
+
+
+async def warn_late(bot_, what: str, late_s: float, skipped: bool):
+    """Báo bạn khi điện thoại bị treo/mất mạng làm job trễ. Gộp: nhiều job trễ cùng đợt chỉ báo 1 tin."""
+    now = dt.datetime.now(TZ)
+    if _last_late[0] and (now - _last_late[0]).total_seconds() < 600 and not skipped:
+        return
+    _last_late[0] = now
+    mins = int(late_s // 60)
+    txt = (f"⚠️ Điện thoại bị treo/mất mạng: lượt '{what}' " +
+           (f"đã BỊ BỎ vì trễ {mins} phút." if skipped else f"chạy trễ {mins} phút (đã chạy bù)."))
+    try:
+        await send_admin(bot_, txt)
+    except Exception:
+        logging.exception("Không báo được job trễ")
+
+
+CATCHUP = []  # (tên, job, giờ hẹn): job quan trọng được chạy bù khi bot khởi động lại muộn
+
+
+def _sched_time(when):
+    now = dt.datetime.now(TZ)
+    sched = dt.datetime.combine(now.date(), when.replace(tzinfo=None), tzinfo=TZ)
+    return sched - dt.timedelta(days=1) if sched > now else sched  # job tối chạy bù sau nửa đêm
+
+
+def daily(app, cb, when, critical=False, **kw):
+    key = f"ran:{cb.__name__}@{when:%H:%M}"
+
     async def guarded(ctx):
+        sched = _sched_time(when)
+        late = (dt.datetime.now(TZ) - sched).total_seconds()
+        if late > LATE_WARN:
+            await warn_late(ctx.bot, f"{cb.__name__} {when:%H:%M}", late, False)
         if rag.paused():  # /tat: bỏ qua mọi tin tự động
             return
-        return await cb(ctx)
+        before = SEND_FAILS[0]
+        await cb(ctx)
+        if critical and SEND_FAILS[0] == before:  # chỉ đánh dấu đã xong khi gửi được cho bạn
+            db.execute("INSERT OR REPLACE INTO seen VALUES(?,?)", (key, sched.date().isoformat())); db.commit()
     guarded.__name__ = cb.__name__
+    if critical:
+        CATCHUP.append((key, guarded, when))
     app.job_queue.run_daily(guarded, when, job_kwargs={"misfire_grace_time": JOB_GRACE, "coalesce": True}, **kw)
+
+
+async def catchup(ctx):
+    """Khởi động lại sau giờ hẹn (trong vòng JOB_GRACE) mà job quan trọng chưa chạy xong hôm đó -> chạy bù ngay."""
+    for key, job, when in CATCHUP:
+        sched = _sched_time(when)
+        done = db.execute("SELECT val FROM seen WHERE key=?", (key,)).fetchone()
+        if 0 <= (dt.datetime.now(TZ) - sched).total_seconds() < JOB_GRACE and not (done and done[0] == sched.date().isoformat()):
+            logging.info("Chạy bù %s (hẹn %s)", key, sched)
+            await job(ctx)
+
+
+NET_FAILS = [0]
+
+
+async def net_watch(ctx):
+    """Mất mạng/DNS kẹt liên tục ~3 phút -> thoát để vòng lặp run_all.sh khởi động lại (restart đã từng chữa hết lỗi)."""
+    try:
+        await ctx.bot.get_me()
+        NET_FAILS[0] = 0
+    except Exception as e:
+        NET_FAILS[0] += 1
+        logging.warning("Kiểm tra mạng lỗi lần %d: %s", NET_FAILS[0], e)
+        if NET_FAILS[0] >= 3:
+            logging.error("Mạng lỗi liên tục, khởi động lại bot")
+            os._exit(1)
 
 
 async def on_error(update, ctx):
@@ -814,7 +941,7 @@ async def on_error(update, ctx):
 def main():
     app = Application.builder().token(TOKEN).connect_timeout(30).read_timeout(30).write_timeout(30).pool_timeout(30).concurrent_updates(True).post_init(setup_profile).build()
     for name, fn in [("myid", myid), ("start", start), ("lop", lop), ("danhsach", danhsach),
-                     ("mau", mau), ("test", test), ("tudong", tudong), ("tat", tat), ("bat", bat), ("thu4", thu4), ("rasoat", rasoat), ("thanhvien", thanhvien), ("thu5", thu5), ("thu7", make_form_cmd("msg_thu7.txt")), ("thu3", make_form_cmd("msg_thu3.txt")), ("giaoduc", make_form_cmd("msg_cn_giaoduc.txt")), ("dangle", make_form_cmd("msg_cn_dangle.txt")), ("kt", kt_cmd), ("chuyen", chuyen), ("dd", dd), ("hoi", ask)]:
+                     ("mau", mau), ("test", test), ("tudong", tudong), ("tat", tat), ("bat", bat), ("thu4", thu4), ("rasoat", rasoat), ("thanhvien", thanhvien), ("thu5", thu5), ("thu7", make_form_cmd("msg_thu7.txt")), ("thu7sang", make_form_cmd("msg_thu7_sang.txt")), ("thu3", make_form_cmd("msg_thu3.txt")), ("giaoduc", make_form_cmd("msg_cn_giaoduc.txt")), ("dangle", make_form_cmd("msg_cn_dangle.txt")), ("kt", kt_cmd), ("boqua_cn_form_giaoduc", make_skip_cmd("cn_form")), ("boqua_cn_rasoat_giaoduc", make_skip_cmd("cn_gd")), ("boqua_cn_form_dangle", make_skip_cmd("cn_dl")), ("chuyen", chuyen), ("dd", dd), ("hoi", ask)]:
         app.add_handler(CommandHandler(name, fn))
     P = filters.ChatType.PRIVATE
     app.add_handler(ChatMemberHandler(on_added, ChatMemberHandler.MY_CHAT_MEMBER))
@@ -827,22 +954,33 @@ def main():
         daily(app, reminder_job, dt.time(h, m, tzinfo=TZ), data=t)
     h, m = map(int, MANA_TIME.split(":"))
     pre = dt.datetime.combine(dt.date.today(), dt.time(h, m)) - dt.timedelta(minutes=5)
-    daily(app, mana_prenotice, dt.time(pre.hour, pre.minute, tzinfo=TZ))
+    daily(app, mana_prenotice, dt.time(pre.hour, pre.minute, tzinfo=TZ), critical=True)
     for path, hhmm in (("msg_cn_giaoduc.txt", CN_GD_TIME), ("msg_cn_dangle.txt", CN_DL_TIME)):
         fh, fm = map(int, hhmm.split(":"))
-        daily(app, make_form_job(path, 6), dt.time(fh, fm, tzinfo=TZ), name=path)  # 6 = Chủ nhật
+        daily(app, make_form_job(path, 6, {"msg_cn_giaoduc.txt": "cn_form", "msg_cn_dangle.txt": "cn_dl"}[path]), dt.time(fh, fm, tzinfo=TZ), name=path)  # 6 = Chủ nhật
     t3h, t3m = map(int, THU3_TIME.split(":"))
     daily(app, make_form_job("msg_thu3.txt", 1), dt.time(t3h, t3m, tzinfo=TZ), name="msg_thu3.txt")  # 1 = thứ 3
     t7h, t7m = map(int, THU7_TIME.split(":"))
     daily(app, make_form_job("msg_thu7.txt", 5), dt.time(t7h, t7m, tzinfo=TZ), name="msg_thu7.txt")  # 5 = thứ 7
+    ssh, ssm = map(int, THU7S_TIME.split(":"))
+    daily(app, make_form_job("msg_thu7_sang.txt", 5), dt.time(ssh, ssm, tzinfo=TZ), name="msg_thu7_sang.txt")  # 5 = thứ 7 sáng
     t5h, t5m = map(int, THU5_TIME.split(":"))
     daily(app, thu5_job, dt.time(t5h, t5m, tzinfo=TZ))
     th, tm = map(int, THU4_TIME.split(":"))
     daily(app, thu4_job, dt.time(th, tm, tzinfo=TZ))
     kh, km = map(int, KT_TIME.split(":"))
     kpre = dt.datetime.combine(dt.date.today(), dt.time(kh, km)) - dt.timedelta(minutes=5)
-    daily(app, kt_prenotice, dt.time(kpre.hour, kpre.minute, tzinfo=TZ))
+    daily(app, kt_prenotice, dt.time(kpre.hour, kpre.minute, tzinfo=TZ), critical=True)
     app.add_error_handler(on_error)
+    app.job_queue.run_once(catchup, 20)
+    app.job_queue.run_repeating(net_watch, 60, first=60)
+
+    def _missed(ev):  # job trễ quá JOB_GRACE: APScheduler bỏ hẳn, báo bạn để tự gửi tay
+        late = (dt.datetime.now(TZ) - ev.scheduled_run_time).total_seconds()
+        job = app.job_queue.scheduler.get_job(ev.job_id)
+        asyncio.get_running_loop().create_task(warn_late(
+            app.bot, f"{job.name if job else ev.job_id} {ev.scheduled_run_time:%H:%M}", late, True))
+    app.job_queue.scheduler.add_listener(_missed, EVENT_JOB_MISSED)
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 
