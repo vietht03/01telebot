@@ -124,6 +124,16 @@ REVIEWS = [  # id, thứ (0=T2), giờ rà soát, các bảng; nhac=True: chỉ 
     dict(id="kt", days=bot.KT_DAYS, at=_hm(bot.KT_TIME), post="kt"),
 ]
 HISTORY_DAYS = int(os.getenv("HISTORY_DAYS", "35"))  # quét lại bấy nhiêu ngày để dựng lịch sử Mana cho RAG
+MISSED_WINDOW = 6 * 3600  # báo "bị bỏ" chỉ trong 6 giờ sau giờ hẹn, tránh báo lại chuyện cũ khi khởi động
+LATE_WARN = 5 * 60  # trễ quá 5 phút thì báo bạn
+
+
+def _label(rv: dict) -> str:
+    if rv.get("post"):
+        return {"mana": "Mana", "kt": "Cảm nhận KT"}[rv["post"]]
+    return "rà soát " + ", ".join(lb for _, lb in rv["tables"])
+
+
 REVIEW_GRACE = 30 * 60  # reader khởi động trễ quá 30 phút sau giờ hẹn thì bỏ, không báo muộn
 _RANK = {"missing": 0, "absent": 1, "ok": 2}
 
@@ -213,7 +223,7 @@ async def run_review(group, rv: dict, at: str, relay_out: bool):
         if users:
             text = f"Dạ anh chị {' '.join(users)} điểm danh {label.lower()} giúp em nha ạ"
             await notify_admin(text)
-            chi_users = bot.mention_users(miss, True)  # chị không nhận @santa_claws_6
+            chi_users = bot.mention_users(miss, True)  # chị không nhận SELF_USERNAME
             if relay_out and chi_users:
                 bot.relay(f"Dạ anh chị {' '.join(chi_users)} điểm danh {label.lower()} giúp em nha ạ")
         elif not miss:
@@ -249,7 +259,7 @@ async def run_post(group, rv: dict, relay_out: bool):
     line = bot.kt_summary(day0) if weekly else bot.mana_line(now.date())
     await notify_admin(line)
     if relay_out and rv.get("relay", True):
-        bot.relay(bot.kt_summary(day0, True) if weekly else bot.mana_line(now.date(), True))  # bỏ @santa_claws_6
+        bot.relay(bot.kt_summary(day0, True) if weekly else bot.mana_line(now.date(), True))  # bỏ SELF_USERNAME
 
 
 async def list_members(group) -> str:
@@ -297,8 +307,20 @@ async def review_loop(group):
                 due = dt.datetime.combine(now.date(), rv["at"], tzinfo=bot.TZ)
                 key = f"review_done:{rv['id']}"
                 done = bot.db.execute("SELECT val FROM seen WHERE key=?", (key,)).fetchone()
-                if due <= now < due + dt.timedelta(seconds=REVIEW_GRACE) and not (done and done[0] == now.date().isoformat()):
-                    bot.db.execute("INSERT OR REPLACE INTO seen VALUES(?,?)", (key, now.date().isoformat())); bot.db.commit()
+                today = now.date().isoformat()
+                late = (now - due).total_seconds()
+                if late >= REVIEW_GRACE and late < MISSED_WINDOW and not (done and done[0] == today):
+                    mk = bot.db.execute("SELECT val FROM seen WHERE key=?", (f"review_missed:{rv['id']}",)).fetchone()
+                    if not (mk and mk[0] == today) and not bot.rag.paused() and not bot.is_skipped(rv["id"]):
+                        await notify_admin(f"⚠️ Lượt {_label(rv)} {due:%H:%M} đã BỊ BỎ: reader trễ {int(late // 60)} phút "
+                                           "(điện thoại treo/mất mạng) nên không gửi. Bạn dùng /rasoat hoặc gửi tay giúp nhé.")
+                        bot.db.execute("INSERT OR REPLACE INTO seen VALUES(?,?)", (f"review_missed:{rv['id']}", today)); bot.db.commit()
+                        bot.rag.log_event("hệ thống", f"Reader bỏ lượt {rv['id']} {due:%H:%M} vì trễ {int(late // 60)} phút")
+                    continue
+                if due <= now < due + dt.timedelta(seconds=REVIEW_GRACE) and not (done and done[0] == today):
+                    if late > LATE_WARN and not bot.rag.paused() and not bot.is_skipped(rv["id"]):
+                        await notify_admin(f"⚠️ Lượt {_label(rv)} {due:%H:%M} chạy trễ {int(late // 60)} phút (điện thoại treo/mất mạng), đang chạy bù.")
+                    bot.db.execute("INSERT OR REPLACE INTO seen VALUES(?,?)", (key, today)); bot.db.commit()
                     if bot.rag.paused():  # /tat: bỏ qua lượt này
                         continue
                     if bot.is_skipped(rv["id"]):  # /boqua_rasoat: bỏ qua đúng lượt này

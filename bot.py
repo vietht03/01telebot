@@ -56,7 +56,7 @@ async def send_admin(bot, text: str):
     SEND_FAILS[0] += 1
 
 
-SEND_FAILS = [0]  # đếm số lần gửi cho admin thất bại hẳn (để job quan trọng biết mà chạy bù)
+SEND_FAILS = [0]  # đếm số lần gửi cho admin thất bại hẳn 
 
 
 def relay_on() -> bool:
@@ -457,14 +457,14 @@ def load_usernames() -> dict:
     return out
 
 
-SELF_USERNAME = "@santa_claws_6"  # chính bạn: chỉ nhắc riêng bạn, không báo chị
+SELF_USERNAME = os.getenv("SELF_USERNAME", "").strip().lower()  # @username của chính bạn (trong .env): chỉ nhắc riêng bạn, không báo chị
 
 
 def mention_users(codes, for_chi: bool = False) -> list:
-    """@username của những mã còn thiếu. for_chi=True: bỏ @santa_claws_6 (chỉ nhắc riêng bạn)."""
+    """@username của những mã còn thiếu. for_chi=True: bỏ SELF_USERNAME (chỉ nhắc riêng bạn)."""
     names = load_usernames()
     users = [names[c.split("-")[0].strip()] for c in codes if c.split("-")[0].strip() in names]
-    return [u for u in users if not (for_chi and u.lower() == SELF_USERNAME)]
+    return [u for u in users if not (for_chi and SELF_USERNAME and u.lower() == SELF_USERNAME)]
 
 
 def mention_msg(codes, phrase: str, for_chi: bool = False) -> str:
@@ -475,7 +475,7 @@ def mention_msg(codes, phrase: str, for_chi: bool = False) -> str:
 
 def remind_line(codes, phrase: str, for_chi: bool = False) -> str:
     """'Dạ anh chị @a @b {phrase} giúp em nha ạ'. Bản cho bạn: nếu chưa ai có @username thì liệt kê mã.
-    Bản cho chị (for_chi): bỏ @santa_claws_6; không còn ai thì trả '' (không gửi chị)."""
+    Bản cho chị (for_chi): bỏ SELF_USERNAME; không còn ai thì trả '' (không gửi chị)."""
     msg = mention_msg(codes, phrase, for_chi)
     return msg if (msg or for_chi) else "Chưa có @username trong usernames.txt cho: " + ", ".join(codes)
 
@@ -490,7 +490,7 @@ async def mana_prenotice(ctx: ContextTypes.DEFAULT_TYPE):
     if any(st == "missing" for _, st, _ in mana_rows(now.date())):  # có người chưa điểm danh: báo bạn rồi chuyển chị
         line = mana_line(now.date())
         await send_admin(ctx.bot, line)
-        relay(mana_line(now.date(), True))  # chuyển chị (bỏ @santa_claws_6; tắt bằng /chuyen off)
+        relay(mana_line(now.date(), True))  # chuyển chị (bỏ SELF_USERNAME; tắt bằng /chuyen off)
 
 
 # ---------- báo cáo tuần (mỗi người 7 ô T2..CN) ----------
@@ -660,7 +660,7 @@ async def kt_prenotice(ctx: ContextTypes.DEFAULT_TYPE):
                       "Nếu có, bạn copy bài dán vào đây giúp.")
     if kt_missing(start):  # có người chưa cảm nhận: báo bạn, chuyển chị, rồi soạn sẵn tin nhắc cho bạn
         await send_admin(ctx.bot, kt_summary(start))
-        relay(kt_summary(start, True))  # chuyển chị (bỏ @santa_claws_6)
+        relay(kt_summary(start, True))  # chuyển chị (bỏ SELF_USERNAME)
 
 
 # ---------- tin nhắn cố định gửi cho bạn lúc 11:00 thứ 4 (nội dung nằm trong msg_thu4.txt, gửi y nguyên) ----------
@@ -879,43 +879,31 @@ async def warn_late(bot_, what: str, late_s: float, skipped: bool):
         logging.exception("Không báo được job trễ")
 
 
-CATCHUP = []  # (tên, job, giờ hẹn): job quan trọng được chạy bù khi bot khởi động lại muộn
-
-
 def _sched_time(when):
     now = dt.datetime.now(TZ)
     sched = dt.datetime.combine(now.date(), when.replace(tzinfo=None), tzinfo=TZ)
     return sched - dt.timedelta(days=1) if sched > now else sched  # job tối chạy bù sau nửa đêm
 
 
-def daily(app, cb, when, critical=False, **kw):
-    key = f"ran:{cb.__name__}@{when:%H:%M}"
+EXACT_WINDOW = int(os.getenv("EXACT_WINDOW_S", "120"))  # nhắc 17:25/23:25 chỉ gửi trong ~2 phút đầu (25->27), qua rồi thì bỏ
 
+
+def daily(app, cb, when, exact=False, **kw):
+    """exact=True: lượt nhắc đúng giờ, trễ quá EXACT_WINDOW giây thì bỏ hẳn (không chạy bù, không báo)."""
     async def guarded(ctx):
-        sched = _sched_time(when)
-        late = (dt.datetime.now(TZ) - sched).total_seconds()
+        late = (dt.datetime.now(TZ) - _sched_time(when)).total_seconds()
+        if exact and late > EXACT_WINDOW:
+            logging.warning("Bỏ %s %s vì trễ %d giây", cb.__name__, when.strftime("%H:%M"), late)
+            rag.log_event("hệ thống", f"Bỏ lượt nhắc {cb.__name__} {when:%H:%M} vì bot trễ {int(late // 60)} phút (đã quá giờ nhắc)")
+            return
         if late > LATE_WARN:
             await warn_late(ctx.bot, f"{cb.__name__} {when:%H:%M}", late, False)
         if rag.paused():  # /tat: bỏ qua mọi tin tự động
             return
-        before = SEND_FAILS[0]
         await cb(ctx)
-        if critical and SEND_FAILS[0] == before:  # chỉ đánh dấu đã xong khi gửi được cho bạn
-            db.execute("INSERT OR REPLACE INTO seen VALUES(?,?)", (key, sched.date().isoformat())); db.commit()
     guarded.__name__ = cb.__name__
-    if critical:
-        CATCHUP.append((key, guarded, when))
-    app.job_queue.run_daily(guarded, when, job_kwargs={"misfire_grace_time": JOB_GRACE, "coalesce": True}, **kw)
-
-
-async def catchup(ctx):
-    """Khởi động lại sau giờ hẹn (trong vòng JOB_GRACE) mà job quan trọng chưa chạy xong hôm đó -> chạy bù ngay."""
-    for key, job, when in CATCHUP:
-        sched = _sched_time(when)
-        done = db.execute("SELECT val FROM seen WHERE key=?", (key,)).fetchone()
-        if 0 <= (dt.datetime.now(TZ) - sched).total_seconds() < JOB_GRACE and not (done and done[0] == sched.date().isoformat()):
-            logging.info("Chạy bù %s (hẹn %s)", key, sched)
-            await job(ctx)
+    grace = EXACT_WINDOW if exact else JOB_GRACE
+    app.job_queue.run_daily(guarded, when, job_kwargs={"misfire_grace_time": grace, "coalesce": True}, **kw)
 
 
 NET_FAILS = [0]
@@ -954,7 +942,7 @@ def main():
         daily(app, reminder_job, dt.time(h, m, tzinfo=TZ), data=t)
     h, m = map(int, MANA_TIME.split(":"))
     pre = dt.datetime.combine(dt.date.today(), dt.time(h, m)) - dt.timedelta(minutes=5)
-    daily(app, mana_prenotice, dt.time(pre.hour, pre.minute, tzinfo=TZ), critical=True)
+    daily(app, mana_prenotice, dt.time(pre.hour, pre.minute, tzinfo=TZ), exact=True)
     for path, hhmm in (("msg_cn_giaoduc.txt", CN_GD_TIME), ("msg_cn_dangle.txt", CN_DL_TIME)):
         fh, fm = map(int, hhmm.split(":"))
         daily(app, make_form_job(path, 6, {"msg_cn_giaoduc.txt": "cn_form", "msg_cn_dangle.txt": "cn_dl"}[path]), dt.time(fh, fm, tzinfo=TZ), name=path)  # 6 = Chủ nhật
@@ -970,14 +958,15 @@ def main():
     daily(app, thu4_job, dt.time(th, tm, tzinfo=TZ))
     kh, km = map(int, KT_TIME.split(":"))
     kpre = dt.datetime.combine(dt.date.today(), dt.time(kh, km)) - dt.timedelta(minutes=5)
-    daily(app, kt_prenotice, dt.time(kpre.hour, kpre.minute, tzinfo=TZ), critical=True)
+    daily(app, kt_prenotice, dt.time(kpre.hour, kpre.minute, tzinfo=TZ), exact=True)
     app.add_error_handler(on_error)
-    app.job_queue.run_once(catchup, 20)
     app.job_queue.run_repeating(net_watch, 60, first=60)
 
     def _missed(ev):  # job trễ quá JOB_GRACE: APScheduler bỏ hẳn, báo bạn để tự gửi tay
         late = (dt.datetime.now(TZ) - ev.scheduled_run_time).total_seconds()
         job = app.job_queue.scheduler.get_job(ev.job_id)
+        if job and job.name in ("mana_prenotice", "kt_prenotice"):
+            return  # lượt nhắc 17:25/23:25 qua giờ thì bỏ, không báo
         asyncio.get_running_loop().create_task(warn_late(
             app.bot, f"{job.name if job else ev.job_id} {ev.scheduled_run_time:%H:%M}", late, True))
     app.job_queue.scheduler.add_listener(_missed, EVENT_JOB_MISSED)
