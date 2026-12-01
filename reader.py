@@ -51,16 +51,29 @@ async def notify_admin(text: str, log_it: bool = True):
         log.exception("Không báo được cho admin")
 
 
-async def outbox_loop():
+async def outbox_loop(group=None):
     target = None
     while True:
         try:
             await asyncio.sleep(5)
-            rows = bot.db.execute("SELECT id, text, created FROM outbox WHERE status='new' ORDER BY id").fetchall()
-            for oid, text, created in rows:
+            rows = bot.db.execute("SELECT id, text, created, COALESCE(dest,'chi') FROM outbox WHERE status='new' ORDER BY id").fetchall()
+            for oid, text, created, dest in rows:
                 if time.time() - created > RELAY_MAX_AGE:
                     bot.db.execute("UPDATE outbox SET status='expired' WHERE id=?", (oid,)); bot.db.commit()
                     log.warning("Bỏ tin quá hạn id=%s", oid)
+                    continue
+                if dest == "nhom":  # form điểm danh đăng vào nhóm báo cáo bằng tài khoản của bạn
+                    if group is None:
+                        bot.db.execute("UPDATE outbox SET status='failed' WHERE id=?", (oid,)); bot.db.commit()
+                        await notify_admin("⚠️ Không đăng được form vào nhóm: reader không tìm thấy nhóm.", log_it=False)
+                        continue
+                    await client.send_message(group, text, parse_mode=None, link_preview=False)
+                    bot.db.execute("UPDATE outbox SET status='sent' WHERE id=?", (oid,)); bot.db.commit()
+                    first = text.strip().splitlines()[0][:60]
+                    log.info("Đã đăng vào nhóm: %s", first)
+                    bot.rag.log_event("đăng vào nhóm", text)
+                    await notify_admin(f"✅ Đã đăng vào nhóm: {first}", log_it=False)
+                    await asyncio.sleep(2)
                     continue
                 if target is None:
                     target = await client.get_entity(RELAY_TARGET)
@@ -416,8 +429,7 @@ async def main():
         asyncio.create_task(delayed_reply(event.chat_id, sender.id, event.message.date))
 
     asyncio.create_task(review_loop(group))
-    if RELAY_TARGET:
-        asyncio.create_task(outbox_loop())
+    asyncio.create_task(outbox_loop(group))
     await client.run_until_disconnected()
 
 

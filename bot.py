@@ -64,6 +64,29 @@ def relay_on() -> bool:
     return not row or row[0] != "off"
 
 
+try:
+    db.execute("ALTER TABLE outbox ADD COLUMN dest TEXT DEFAULT 'chi'")  # 'chi' = chị, 'nhom' = nhóm báo cáo
+except sqlite3.OperationalError:
+    pass
+
+
+def group_post_on() -> bool:
+    row = db.execute("SELECT val FROM seen WHERE key='group_post'").fetchone()
+    return not row or row[0] != "off"
+
+
+def post_group(text: str, key: str):
+    """Xếp form vào hàng đợi để reader đăng vào nhóm bằng tài khoản của bạn. Mỗi form (key) chỉ đăng 1 lần/ngày."""
+    today = dt.datetime.now(TZ).date().isoformat()
+    row = db.execute("SELECT val FROM seen WHERE key=?", ("gp:" + key,)).fetchone()
+    if not text or (row and row[0] == today) or not group_post_on() or rag.paused():
+        return
+    import time
+    db.execute("INSERT OR REPLACE INTO seen VALUES(?,?)", ("gp:" + key, today))
+    db.execute("INSERT INTO outbox(text, created, dest) VALUES(?,?,'nhom')", (text, time.time()))
+    db.commit()
+
+
 def relay(text: str):
     """Xếp tin vào hàng đợi để tài khoản Telegram của bạn (chương trình reader) gửi tiếp cho người nhận."""
     if text and relay_on() and not rag.paused():  # text rỗng = không có gì để báo chị
@@ -191,6 +214,15 @@ async def chuyen(update: Update, ctx):
         db.commit()
     state = "BẬT" if relay_on() else "TẮT"
     await update.message.reply_text(f"Tự động gửi các báo cáo cho chị: {state}.\nDùng /chuyen on hoặc /chuyen off.")
+
+
+@admin_only
+async def nhom(update: Update, ctx):
+    arg = ctx.args[0].lower() if ctx.args else ""
+    if arg in ("on", "off"):
+        db.execute("INSERT OR REPLACE INTO seen VALUES('group_post',?)", (arg,))
+        db.commit()
+    await update.message.reply_text(f"Tự đăng form điểm danh vào nhóm: {'BẬT' if group_post_on() else 'TẮT'}.\nDùng /nhom on hoặc /nhom off.")
 
 
 # ---------- tiện ích ----------
@@ -684,6 +716,7 @@ async def thu4_job(ctx: ContextTypes.DEFAULT_TYPE):
     if dt.datetime.now(TZ).weekday() == 2:  # thứ 4
         await send_admin(ctx.bot, render_thu4())
         relay(render_thu4())
+        post_group(render_thu4(), "msg_thu4")
 
 
 def make_form_job(path: str, weekday: int, skip_id: str = None):
@@ -696,6 +729,7 @@ def make_form_job(path: str, weekday: int, skip_id: str = None):
             text = render_msg(path)
             await send_admin(ctx.bot, text)
             relay(text)
+            post_group(text, path)
     return job
 
 
@@ -710,6 +744,7 @@ async def thu5_job(ctx: ContextTypes.DEFAULT_TYPE):
     if dt.datetime.now(TZ).weekday() == 3:  # thứ 5
         await send_admin(ctx.bot, render_thu5())
         relay(render_thu5())
+        post_group(render_thu5(), "msg_thu5")
 
 
 @admin_only
@@ -836,6 +871,7 @@ async def setup_profile(app):
         BotCommand("tat", "Tạm dừng mọi tin tự động"),
         BotCommand("bat", "Bật lại tin tự động"),
         BotCommand("chuyen", "Bật/tắt tự gửi báo cáo cho chị"),
+        BotCommand("nhom", "Bật/tắt tự đăng form điểm danh vào nhóm"),
         BotCommand("tudong", "Bật/tắt tự động trả lời đang bận"),
         BotCommand("start", "Xem hướng dẫn"),
     ])
@@ -929,7 +965,7 @@ async def on_error(update, ctx):
 def main():
     app = Application.builder().token(TOKEN).connect_timeout(30).read_timeout(30).write_timeout(30).pool_timeout(30).concurrent_updates(True).post_init(setup_profile).build()
     for name, fn in [("myid", myid), ("start", start), ("lop", lop), ("danhsach", danhsach),
-                     ("mau", mau), ("test", test), ("tudong", tudong), ("tat", tat), ("bat", bat), ("thu4", thu4), ("rasoat", rasoat), ("thanhvien", thanhvien), ("thu5", thu5), ("thu7", make_form_cmd("msg_thu7.txt")), ("thu7sang", make_form_cmd("msg_thu7_sang.txt")), ("thu3", make_form_cmd("msg_thu3.txt")), ("giaoduc", make_form_cmd("msg_cn_giaoduc.txt")), ("dangle", make_form_cmd("msg_cn_dangle.txt")), ("kt", kt_cmd), ("boqua_cn_form_giaoduc", make_skip_cmd("cn_form")), ("boqua_cn_rasoat_giaoduc", make_skip_cmd("cn_gd")), ("boqua_cn_form_dangle", make_skip_cmd("cn_dl")), ("chuyen", chuyen), ("dd", dd), ("hoi", ask)]:
+                     ("mau", mau), ("test", test), ("tudong", tudong), ("tat", tat), ("bat", bat), ("thu4", thu4), ("rasoat", rasoat), ("thanhvien", thanhvien), ("thu5", thu5), ("thu7", make_form_cmd("msg_thu7.txt")), ("thu7sang", make_form_cmd("msg_thu7_sang.txt")), ("thu3", make_form_cmd("msg_thu3.txt")), ("giaoduc", make_form_cmd("msg_cn_giaoduc.txt")), ("dangle", make_form_cmd("msg_cn_dangle.txt")), ("kt", kt_cmd), ("boqua_cn_form_giaoduc", make_skip_cmd("cn_form")), ("boqua_cn_rasoat_giaoduc", make_skip_cmd("cn_gd")), ("boqua_cn_form_dangle", make_skip_cmd("cn_dl")), ("chuyen", chuyen), ("nhom", nhom), ("dd", dd), ("hoi", ask)]:
         app.add_handler(CommandHandler(name, fn))
     P = filters.ChatType.PRIVATE
     app.add_handler(ChatMemberHandler(on_added, ChatMemberHandler.MY_CHAT_MEMBER))
