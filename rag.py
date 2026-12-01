@@ -27,6 +27,8 @@ CREATE TABLE IF NOT EXISTS seen(key TEXT PRIMARY KEY, val TEXT);
 CREATE TABLE IF NOT EXISTS activity(id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT, kind TEXT, text TEXT);
 """)
 
+db.execute("CREATE TABLE IF NOT EXISTS memory(key TEXT PRIMARY KEY, fact TEXT, updated TEXT)")  # bộ nhớ dài hạn
+db.execute("CREATE TABLE IF NOT EXISTS chat_turns(id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT, q TEXT, a TEXT)")  # bộ nhớ ngắn hạn
 db.execute("CREATE TABLE IF NOT EXISTS kt_posts(src TEXT PRIMARY KEY, week TEXT, at TEXT, rows TEXT)")
 db.execute("CREATE TABLE IF NOT EXISTS mana_posts(src TEXT PRIMARY KEY, day TEXT, at TEXT, rows TEXT)")
 
@@ -274,7 +276,8 @@ SYSTEM = (
     "phiền phức, vô dụng của họ trong chính câu hỏi vừa rồi; mỗi lần một kiểu khác nhau, KHÔNG lặp lại câu cũ. "
     "Chỉ nhắm vào hành vi/câu hỏi của họ; không xúc phạm giới tính, dân tộc, tôn giáo, ngoại hình, bệnh tật, "
     "không đe dọa. SAU ĐÓ xuống dòng và trả lời ĐẦY ĐỦ, CHÍNH XÁC, NGẮN GỌN như hướng dẫn bên dưới "
-    "(giọng cộc lốc nhưng số liệu không được sai, không dài dòng, không xin lỗi, không giải thích về việc mắng).\n"
+    "(giọng cộc lốc nhưng số liệu không được sai, không dài dòng, không xin lỗi, không giải thích về việc mắng). "
+    "CHỈ dùng tiếng Việt, tuyệt đối không chèn chữ Hán, chữ Nhật hay ký tự ngoại ngữ nào.\n"
     "Bạn là trợ lý điểm danh của một nhóm Telegram. Trả lời bằng tiếng Việt, ngắn gọn, "
     "chỉ dựa trên DỮ LIỆU ĐIỂM DANH và TÀI LIỆU được cung cấp. Nếu thông tin không có, "
     "hãy nói rõ là không có, đừng bịa. Khi trích nội quy, nêu tên file nguồn.\n"
@@ -289,6 +292,11 @@ SYSTEM = (
     "một ngày hoặc giờ cụ thể thì dùng dòng '=> Tại HH:MM' hoặc mốc gần nhất, liệt kê mã và các ngày còn trống.\n"
     "THỐNG KÊ ĐÃ ĐẾM là số liệu đã tính sẵn bằng code: khi hỏi 'ai hay thiếu nhất', 'bao nhiêu lần', hãy lấy số từ đó, "
     "KHÔNG tự đếm lại; xếp từ nhiều đến ít và nêu khoảng thời gian tính.\n"
+    "BỘ NHỚ DÀI HẠN (bo_nho_dai_han) là những điều chủ đã dạy bạn: tên của bạn, ngày sinh, sở thích, quy ước... Đó là sự thật "
+    "của bạn, luôn đúng và ưu tiên cao nhất. Khi được hỏi về chính bạn hoặc về chủ (ví dụ 'bạn tên gì', 'bạn sinh ngày mấy', "
+    "'tôi là ai') thì trả lời theo bộ nhớ, xưng 'tôi' (ví dụ 'Tôi tên là Thảo'); không có trong bộ nhớ mới nói không biết. "
+    "Nếu có vua_ghi_nho thì đó là điều vừa được lưu: sau câu mắng hãy xác nhận ngắn gọn đã nhớ gì (1 câu). "
+    "BỘ NHỚ NGẮN HẠN (tri_nho_ngan_han) là các lượt hội thoại gần đây.\n"
     "Các lượt trước (luot_truoc) là hội thoại đang diễn ra: câu hỏi ngắn như 'còn hôm qua?', 'vậy ai nữa?' phải hiểu theo ngữ cảnh đó. "
     "Trả lời đi thẳng vào kết quả ở dòng đầu, rồi mới tới chi tiết (dạng gạch đầu dòng ngắn nếu có nhiều người); "
     "nếu câu hỏi mơ hồ (thiếu ngày/giờ/loại báo cáo) thì nêu giả định bạn dùng hoặc hỏi lại một câu ngắn."
@@ -298,11 +306,11 @@ SYSTEM = (
 GEMINI_FALLBACKS = ["gemini-3.5-flash", "gemini-3.1-flash-lite", "gemini-3.7-flash", "gemini-3.8-flash"]
 
 
-async def _ask_gemini(user: str) -> str:
+async def _ask_gemini(user: str, system: str = None) -> str:
     """Gọi Gemini bằng HTTP thuần (httpx) để không cần cài SDK nặng, chạy được cả trên điện thoại."""
     import httpx
     key = os.environ["GEMINI_API_KEY"]
-    body = {"systemInstruction": {"parts": [{"text": SYSTEM}]},
+    body = {"systemInstruction": {"parts": [{"text": system or SYSTEM}]},
             "contents": [{"role": "user", "parts": [{"text": user}]}],
             "generationConfig": {"maxOutputTokens": 4096}}
     last = None
@@ -391,6 +399,87 @@ _TOPICS = {  # chủ đề -> từ khóa; chỉ nhét dữ liệu liên quan và
     "log": ("bot", "gửi", "nhắc", "lúc mấy", "tin ", "tạm dừng", "/tat", "báo cáo cho", "chuyển"),
     "stats": ("hay ", "nhiều nhất", "ít nhất", "thống kê", "bao nhiêu lần", "thường", "tháng", "xếp hạng", "top", "mấy lần", "tổng"),
 }
+# ---------- bộ nhớ dài hạn: những điều chủ dạy bot (tên, ngày sinh, sở thích...), lưu trong DB nên không mất khi khởi động lại ----------
+MEM_MAX = 60
+_MEM_GATE = re.compile(r"(bạn|ban|em|mày)\s+(tên|ten|là|la|sinh|tuổi|tuoi|thích|thich|ở|quê|que)|tên\s+(bạn|của bạn|tôi|của tôi)|"
+                       r"(tôi|toi|mình|minh)\s+(tên|ten|là|la|sinh|tuổi|thích|ở|quê)|gọi\s+(bạn|tôi|mình)|sinh\s*(nhật|ngày)|"
+                       r"\bnhớ\b|ghi\s*nhớ|nạp|kiến thức|hãy biết|từ nay|từ giờ|quy ước", re.I)
+_MEM_QUESTION = re.compile(r"\?|\b(gì|nào|mấy|bao nhiêu|ai|đâu|sao|không|chưa|hả|nhỉ)\s*$", re.I)
+
+_MEM_SYSTEM = (
+    "Bạn là bộ trích xuất trí nhớ. Đọc tin nhắn của chủ và rút ra các SỰ THẬT cần nhớ lâu dài về chính trợ lý (bot) hoặc về chủ: "
+    "tên, ngày sinh, tuổi, sở thích, quy ước, thông tin chủ muốn nạp. Chỉ lấy khi tin nhắn là một câu KHẲNG ĐỊNH/DẠY BẢO; "
+    "câu hỏi hoặc trò chuyện thường thì trả []. Trả về DUY NHẤT một mảng JSON, mỗi phần tử {\"key\": ..., \"fact\": ...}. "
+    "key là mã ngắn không dấu dạng snake_case cho ĐÚNG loại thông tin (ví dụ bot_ten, bot_ngay_sinh, bot_tuoi, chu_ten, chu_ngay_sinh; "
+    "thông tin khác thì đặt key mô tả như bot_so_thich); cùng loại thông tin phải cùng key để bản mới thay bản cũ. "
+    "fact là một câu tiếng Việt ngắn, đầy đủ ý, góc nhìn thứ ba (ví dụ 'Tên của bot là Thảo.', 'Ngày sinh của bot là 25/04.'). "
+    "Nếu chủ bảo quên/xóa một điều thì thêm phần tử {\"key\": ..., \"fact\": \"\"} (fact rỗng = xóa)."
+)
+
+
+def memory_rows():
+    return db.execute("SELECT key, fact FROM memory ORDER BY updated DESC LIMIT ?", (MEM_MAX,)).fetchall()
+
+
+def memory_text() -> str:
+    rows = memory_rows()
+    return "\n".join(f"- {f}" for _, f in rows) or "(chưa nhớ điều gì)"
+
+
+def forget(arg: str) -> str:
+    rows = memory_rows()
+    arg = (arg or "").strip().lower()
+    if arg == "all":
+        db.execute("DELETE FROM memory"); db.commit()
+        return "Đã xóa toàn bộ bộ nhớ dài hạn."
+    if arg.isdigit() and 1 <= int(arg) <= len(rows):
+        k, f = rows[int(arg) - 1]
+        db.execute("DELETE FROM memory WHERE key=?", (k,)); db.commit()
+        return f"Đã quên: {f}"
+    return "Dùng /quen <số thứ tự> hoặc /quen all. Xem số thứ tự bằng /bonho."
+
+
+async def remember(text: str) -> list:
+    """Nếu tin nhắn dạy bot điều gì (tên, ngày sinh, ...) thì lưu vào bộ nhớ dài hạn; trả về danh sách điều vừa lưu."""
+    t = text.strip()
+    if not t or t.startswith("/") or not _MEM_GATE.search(t) or _MEM_QUESTION.search(t):
+        return []
+    gkey = os.getenv("GEMINI_API_KEY", "")
+    if not gkey or gkey.startswith("dán"):
+        return []
+    import json
+    try:
+        raw = await _ask_gemini(f"Tin nhắn của chủ: {t}", _MEM_SYSTEM)
+        m = re.search(r"\[.*\]", raw, re.S)
+        items = json.loads(m.group(0)) if m else []
+    except Exception:
+        return []  # trích xuất lỗi thì thôi, vẫn trả lời bình thường
+    saved = []
+    now = dt.datetime.now(TZ).isoformat(timespec="seconds")
+    for it in items if isinstance(items, list) else []:
+        key = re.sub(r"[^a-z0-9_]", "", str(it.get("key", "")).lower())[:40]
+        fact = str(it.get("fact", "")).strip()[:300]
+        if not key:
+            continue
+        if fact:
+            db.execute("INSERT OR REPLACE INTO memory VALUES(?,?,?)", (key, fact, now))
+            saved.append(fact)
+        else:
+            db.execute("DELETE FROM memory WHERE key=?", (key,))
+            saved.append("(đã quên một điều theo yêu cầu)")
+    db.commit()
+    if saved:
+        log_event("hệ thống", "Ghi nhớ dài hạn: " + "; ".join(saved))
+    return saved
+
+
+def recent_turns(limit: int = 8, hours: int = 12):
+    """Bộ nhớ ngắn hạn: các lượt hội thoại gần đây (còn sau khi khởi động lại)."""
+    since = (dt.datetime.now(TZ) - dt.timedelta(hours=hours)).isoformat(timespec="seconds")
+    rows = db.execute("SELECT q, a FROM chat_turns WHERE at>=? ORDER BY id DESC LIMIT ?", (since, limit)).fetchall()
+    return rows[::-1]
+
+
 HISTORY = []  # [(câu hỏi, trả lời)] gần nhất, để hỏi tiếp kiểu "còn hôm qua thì sao?"
 HISTORY_TURNS = 6
 
@@ -416,6 +505,9 @@ def search_terms(query: str):
 
 
 async def answer(question: str) -> str:
+    saved = await remember(question)  # dạy bot điều gì thì nhớ ngay, trước khi trả lời
+    if not HISTORY:  # vừa khởi động lại: nạp lại bộ nhớ ngắn hạn từ DB
+        HISTORY.extend(recent_turns(HISTORY_TURNS))
     topics = _topics(question)
     # câu hỏi nối tiếp không nêu ngày/giờ: mượn ngày/giờ từ câu trước
     ctxq = question
@@ -428,7 +520,10 @@ async def answer(question: str) -> str:
                           (" OR ".join(f'"{w}"' for w in ws),)).fetchall()
     docs = "\n\n".join(f"[{s}] {t}" for s, t in hits) or "(không tìm thấy đoạn tài liệu liên quan)"
     now = dt.datetime.now(TZ)
-    parts = [f"<bay_gio>{now:%Y-%m-%d %H:%M} ({_WD[now.weekday()]}), múi giờ Việt Nam. "
+    parts = [f"<bo_nho_dai_han>\n{memory_text()}\n</bo_nho_dai_han>"]
+    if saved:
+        parts.append("<vua_ghi_nho>\n" + "\n".join(f"- {x}" for x in saved) + "\n</vua_ghi_nho>")
+    parts += [f"<bay_gio>{now:%Y-%m-%d %H:%M} ({_WD[now.weekday()]}), múi giờ Việt Nam. "
              f"Chế độ tạm dừng: {'ĐANG TẮT (/tat)' if paused() else 'bình thường'}</bay_gio>"]
     if "log" in topics:
         parts += [f"<lich_tu_dong>\n{schedule_text()}\n</lich_tu_dong>",
@@ -446,4 +541,8 @@ async def answer(question: str) -> str:
     ans = await (_ask_gemini(user) if gkey and not gkey.startswith("dán") else _ask_claude(user))
     HISTORY.append((question, ans[:1500]))
     del HISTORY[:-HISTORY_TURNS]
+    db.execute("INSERT INTO chat_turns(at, q, a) VALUES(?,?,?)",
+               (dt.datetime.now(TZ).isoformat(timespec="seconds"), question[:1500], ans[:1500]))
+    db.execute("DELETE FROM chat_turns WHERE id NOT IN (SELECT id FROM chat_turns ORDER BY id DESC LIMIT 200)")
+    db.commit()
     return ans

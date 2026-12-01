@@ -217,6 +217,18 @@ async def chuyen(update: Update, ctx):
 
 
 @admin_only
+async def bonho(update: Update, ctx):
+    rows = rag.memory_rows()
+    body = "\n".join(f"{i}. {f}" for i, (_, f) in enumerate(rows, 1)) or "(chưa nhớ điều gì)"
+    await update.message.reply_text("🧠 Bộ nhớ dài hạn của bot:\n" + body + "\n\nXóa: /quen <số> hoặc /quen all")
+
+
+@admin_only
+async def quen(update: Update, ctx):
+    await update.message.reply_text(rag.forget(ctx.args[0] if ctx.args else ""))
+
+
+@admin_only
 async def nhom(update: Update, ctx):
     arg = ctx.args[0].lower() if ctx.args else ""
     if arg in ("on", "off"):
@@ -872,6 +884,8 @@ async def setup_profile(app):
         BotCommand("bat", "Bật lại tin tự động"),
         BotCommand("chuyen", "Bật/tắt tự gửi báo cáo cho chị"),
         BotCommand("nhom", "Bật/tắt tự đăng form điểm danh vào nhóm"),
+        BotCommand("bonho", "Xem bộ nhớ dài hạn của bot"),
+        BotCommand("quen", "Xóa một điều bot đã nhớ (/quen 1 hoặc /quen all)"),
         BotCommand("tudong", "Bật/tắt tự động trả lời đang bận"),
         BotCommand("start", "Xem hướng dẫn"),
     ])
@@ -965,7 +979,7 @@ async def on_error(update, ctx):
 def main():
     app = Application.builder().token(TOKEN).connect_timeout(30).read_timeout(30).write_timeout(30).pool_timeout(30).concurrent_updates(True).post_init(setup_profile).build()
     for name, fn in [("myid", myid), ("start", start), ("lop", lop), ("danhsach", danhsach),
-                     ("mau", mau), ("test", test), ("tudong", tudong), ("tat", tat), ("bat", bat), ("thu4", thu4), ("rasoat", rasoat), ("thanhvien", thanhvien), ("thu5", thu5), ("thu7", make_form_cmd("msg_thu7.txt")), ("thu7sang", make_form_cmd("msg_thu7_sang.txt")), ("thu3", make_form_cmd("msg_thu3.txt")), ("giaoduc", make_form_cmd("msg_cn_giaoduc.txt")), ("dangle", make_form_cmd("msg_cn_dangle.txt")), ("kt", kt_cmd), ("boqua_cn_form_giaoduc", make_skip_cmd("cn_form")), ("boqua_cn_rasoat_giaoduc", make_skip_cmd("cn_gd")), ("boqua_cn_form_dangle", make_skip_cmd("cn_dl")), ("chuyen", chuyen), ("nhom", nhom), ("dd", dd), ("hoi", ask)]:
+                     ("mau", mau), ("test", test), ("tudong", tudong), ("tat", tat), ("bat", bat), ("thu4", thu4), ("rasoat", rasoat), ("thanhvien", thanhvien), ("thu5", thu5), ("thu7", make_form_cmd("msg_thu7.txt")), ("thu7sang", make_form_cmd("msg_thu7_sang.txt")), ("thu3", make_form_cmd("msg_thu3.txt")), ("giaoduc", make_form_cmd("msg_cn_giaoduc.txt")), ("dangle", make_form_cmd("msg_cn_dangle.txt")), ("kt", kt_cmd), ("boqua_cn_form_giaoduc", make_skip_cmd("cn_form")), ("boqua_cn_rasoat_giaoduc", make_skip_cmd("cn_gd")), ("boqua_cn_form_dangle", make_skip_cmd("cn_dl")), ("chuyen", chuyen), ("nhom", nhom), ("bonho", bonho), ("quen", quen), ("dd", dd), ("hoi", ask)]:
         app.add_handler(CommandHandler(name, fn))
     P = filters.ChatType.PRIVATE
     app.add_handler(ChatMemberHandler(on_added, ChatMemberHandler.MY_CHAT_MEMBER))
